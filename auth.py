@@ -1,80 +1,79 @@
 """
-Access control for the Testing Center report.
+Password gate for the Testing Center report.
 
-This is a *defense-in-depth* layer on top of Streamlit Community Cloud's own
-sharing restriction (see README.md -- "Restrict who can view the app"). Even
-if Cloud's own gate is ever misconfigured, this check stops the app from
-rendering for anyone whose logged-in email isn't on the allowlist.
+Set the password in Streamlit secrets (never in the code or on GitHub):
 
-Streamlit Community Cloud sets `st.experimental_user` (newer versions:
-`st.user`) once a viewer logs in through Cloud's own auth (Google / email
-magic link). Locally, there is no logged-in user, so local runs show a
-password fallback instead -- useful for testing before you deploy.
+    [access]
+    password = "a-long-passphrase-only-you-and-your-manager-know"
+
+Anyone opening the app sees only a password box until they enter it.
+The check runs on the server, so it can't be skipped from the browser.
+
+Note: this is a lightweight, temporary gate. Failed attempts lock a browser
+session out for a minute, but someone can open a fresh session to try again,
+so use a long passphrase rather than a short word.
 """
 
 from __future__ import annotations
 
+import hmac
+import time
+
 import streamlit as st
 
-
-def _get_logged_in_email() -> str | None:
-    """Supports both the old and new Streamlit APIs for the Cloud-provided
-    viewer identity, since the attribute name changed between versions."""
-    user_obj = getattr(st, "user", None) or getattr(st, "experimental_user", None)
-    if user_obj is None:
-        return None
-    email = getattr(user_obj, "email", None)
-    return email.lower().strip() if email else None
+MAX_ATTEMPTS = 5
+LOCKOUT_SECONDS = 60
 
 
-def require_allowed_email() -> None:
-    """Stops the script (via st.stop()) unless the viewer is allowed in.
-
-    Configure the allowlist in Streamlit secrets as:
-
-        [access]
-        allowed_emails = ["you@example.com"]
-        local_password = "something-only-you-know"   # optional, local use only
-    """
+def require_password() -> None:
+    """Stops the script (st.stop) unless the correct password has been entered."""
     try:
-        allowed_emails = [e.lower().strip() for e in st.secrets["access"]["allowed_emails"]]
+        expected = str(st.secrets["access"]["password"])
     except Exception:
+        expected = ""
+
+    if not expected:
+        # Fail closed: with no password configured, nobody gets in.
         st.error(
-            "No `allowed_emails` configured in secrets. Add an [access] section "
-            "to `.streamlit/secrets.toml` (locally) or to the app's Secrets panel "
-            "(on Streamlit Community Cloud) before this app can run."
+            "No password is configured, so this app is locked. Add an [access] "
+            "section with a `password` to `.streamlit/secrets.toml` (locally) or to "
+            "the app's Secrets panel (on Streamlit Community Cloud)."
         )
         st.stop()
 
-    email = _get_logged_in_email()
+    if st.session_state.get("auth_ok"):
+        return
 
-    if email is not None:
-        # Running on Streamlit Community Cloud with Cloud auth active.
-        if email in allowed_emails:
-            return
-        st.error("This report is restricted. Your account isn't on the access list.")
+    now = time.time()
+    locked_until = st.session_state.get("locked_until", 0)
+    if now < locked_until:
+        st.error(f"Too many incorrect attempts. Try again in {int(locked_until - now) + 1} seconds.")
         st.stop()
-
-    # Running locally (no Cloud auth available) -- fall back to a password
-    # check so you can still test the app on your own machine.
-    local_password = st.secrets.get("access", {}).get("local_password")
-    if not local_password:
-        st.warning(
-            "Running without Streamlit Cloud auth and no `local_password` is set "
-            "in secrets, so this app is unrestricted right now. This is fine for "
-            "local testing, but set `local_password` before sharing the URL."
-        )
-        return
-
-    if st.session_state.get("local_auth_ok"):
-        return
 
     st.title("🔒 Restricted report")
-    pw = st.text_input("Password", type="password")
-    if st.button("Enter"):
-        if pw == local_password:
-            st.session_state["local_auth_ok"] = True
+    with st.form("login_form"):
+        entered = st.text_input("Password", type="password")
+        submitted = st.form_submit_button("Enter")
+
+    if submitted:
+        # compare_digest avoids leaking information through timing differences
+        if hmac.compare_digest(entered.encode("utf-8"), expected.encode("utf-8")):
+            st.session_state["auth_ok"] = True
+            st.session_state["fails"] = 0
             st.rerun()
         else:
+            fails = st.session_state.get("fails", 0) + 1
+            if fails >= MAX_ATTEMPTS:
+                st.session_state["locked_until"] = time.time() + LOCKOUT_SECONDS
+                fails = 0
+            st.session_state["fails"] = fails
             st.error("Incorrect password.")
+
     st.stop()
+
+
+def logout_button() -> None:
+    """Small sidebar button so the session can be closed on a shared computer."""
+    if st.sidebar.button("Log out"):
+        st.session_state["auth_ok"] = False
+        st.rerun()

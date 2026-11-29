@@ -3,13 +3,14 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 
-from auth import require_allowed_email
+from auth import require_password, logout_button
 import data_processing as dp
 
 st.set_page_config(page_title="Testing Center Report", layout="wide")
 
 # ---- Access control: must pass before anything else renders ----
-require_allowed_email()
+require_password()
+logout_button()
 
 st.title("Alternative Testing Center — Exam Time & Scheduling Report")
 st.caption(
